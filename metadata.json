@@ -1,0 +1,6 @@
+{
+  "name": "Urban Brew",
+  "description": "Aplicación de autopedido para cafetería local Urban Brew con menú interactivo y envío a WhatsApp",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
