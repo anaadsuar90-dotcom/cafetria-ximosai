@@ -1,157 +1,852 @@
-import { useMemo, useState } from 'react';
-import { ChevronLeft, Copy, ImageDown, MessageCircle, Minus, Plus, ShoppingBag, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalendarDays,
+  CheckCircle2,
+  ChevronLeft,
+  Coffee,
+  Copy,
+  LoaderCircle,
+  MapPin,
+  MessageCircle,
+  Minus,
+  Plus,
+  ShoppingBag,
+  Trash2,
+  Users,
+  UtensilsCrossed,
+  WifiOff,
+  X
+} from 'lucide-react';
+import { isFirebaseConfigured } from './firebase.js';
+import {
+  commitOrder,
+  createOrderId,
+  createReservation,
+  subscribeProducts,
+  subscribeReservationSlots,
+  subscribeTables
+} from './firebaseData.js';
+import {
+  buildOrderText,
+  dateInputValue,
+  isValidMobile,
+  money,
+  nextHalfHour,
+  normalizePhone,
+  whatsappUrl
+} from './orderUtils.js';
 
-const WHATSAPP_NUMBER = '34660853782';
-const products = [
-  { id: 'bocadillo_tortilla', name: 'Bocadillo de tortilla de patata', description: 'Huevo campero, patata agria y cebolla caramelizada.', price: 6.5, image: 'https://images.unsplash.com/photo-1601050690597-df0568f70950?auto=format&fit=crop&w=1200&q=85' },
-  { id: 'coca_tomate', name: 'Coca de tomate', description: 'Receta tradicional con tomate natural y AOVE.', price: 4.2, image: 'https://images.unsplash.com/photo-1579751626657-72bc17010498?auto=format&fit=crop&w=1200&q=85' },
-  { id: 'croissants', name: 'Croissants', description: 'Mantequilla pura, horneados cada mañana.', price: 2.5, image: 'https://images.unsplash.com/photo-1555507036-ab1f4038808a?auto=format&fit=crop&w=1200&q=85' },
-  { id: 'tostadas', name: 'Tostadas', description: 'Pan de masa madre con tomate fresco y aceite de oliva virgen extra.', price: 3, image: 'https://images.unsplash.com/photo-1525351484163-7529414344d8?auto=format&fit=crop&w=1200&q=85' },
-  { id: 'cafe', name: 'Café', description: 'Specialty blend, tueste medio.', price: 1.8, image: 'https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=1200&q=85' },
-  { id: 'manzanilla', name: 'Manzanilla', description: 'Infusión suave de manzanilla ecológica con toque de miel.', price: 1.6, image: 'https://images.unsplash.com/photo-1576092768241-dec231879fc3?auto=format&fit=crop&w=1200&q=85' }
-];
-const money = new Intl.NumberFormat('es-ES', { style: 'currency', currency: 'EUR' });
+const sourceLabel = source => source === 'waiter' ? 'Camarero' : 'Cliente';
 
-export default function App() {
-  const [cart, setCart] = useState({});
-  const [checkout, setCheckout] = useState(false);
-  const [notice, setNotice] = useState('');
-  const count = Object.values(cart).reduce((sum, value) => sum + value, 0);
-  const total = useMemo(() => products.reduce((sum, product) => sum + product.price * (cart[product.id] || 0), 0), [cart]);
-  const selected = products.filter(product => cart[product.id]);
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Algunos navegadores bloquean Clipboard API aunque el usuario haya pulsado.
+    }
+  }
 
-  const change = (id, delta) => setCart(current => {
-    const next = Math.max(0, (current[id] || 0) + delta);
-    const updated = { ...current, [id]: next };
-    if (!next) delete updated[id];
-    return updated;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.append(textarea);
+  textarea.select();
+  const copied = document.execCommand('copy');
+  textarea.remove();
+  if (!copied) throw new Error('copy-not-supported');
+}
+
+function TablePicker({ tables, reservedTables, selected, onSelect, compact = false }) {
+  const byZone = zone => tables.filter(table => table.zone === zone);
+  const statusFor = table => {
+    if (table.status === 'occupied') return 'occupied';
+    if (table.status === 'reserved' || reservedTables.has(table.id)) return 'reserved';
+    return 'free';
+  };
+
+  return (
+    <div className={`table-map ${compact ? 'compact' : ''}`}>
+      {[
+        ['terrace', 'Terraza'],
+        ['indoor', 'Interior']
+      ].map(([zone, label]) => (
+        <section className="zone" key={zone}>
+          <h3>{label}</h3>
+          <div className="tables">
+            {byZone(zone).map(table => {
+              const status = statusFor(table);
+              return (
+                <button
+                  type="button"
+                  className={`table ${status} ${selected === table.id ? 'selected' : ''}`}
+                  key={table.id}
+                  disabled={status !== 'free'}
+                  onClick={() => onSelect(table.id)}
+                  aria-label={`${table.label}: ${
+                    status === 'free' ? 'libre' : status === 'reserved' ? 'reservada' : 'ocupada'
+                  }`}
+                >
+                  <span>{table.id}</span>
+                  <small>{table.label.replace(/^\w+\s/, '')}</small>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+function ReservationModal({ tables, onClose, notify }) {
+  const defaultSlot = useMemo(() => nextHalfHour(), []);
+  const [form, setForm] = useState({
+    customerName: '',
+    customerPhone: '',
+    date: defaultSlot.date,
+    time: defaultSlot.time,
+    people: 2,
+    tableId: ''
   });
+  const [reservedTables, setReservedTables] = useState(new Set());
+  const [loadingSlots, setLoadingSlots] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmation, setConfirmation] = useState(null);
+  const [error, setError] = useState('');
 
-  const orderText = () => [
-    '☕ *NUEVO PEDIDO - URBAN BREW*',
-    '',
-    ...selected.map(product => `• ${cart[product.id]} × ${product.name} — ${money.format(product.price * cart[product.id])}`),
-    '',
-    `*TOTAL: ${money.format(total)}*`,
-    '',
-    'Pedido enviado desde la carta digital.'
-  ].join('\n');
+  useEffect(() => {
+    setLoadingSlots(true);
+    setForm(current => ({ ...current, tableId: '' }));
+    const unsubscribe = subscribeReservationSlots(
+      form.date,
+      form.time,
+      slots => {
+        setReservedTables(slots);
+        setLoadingSlots(false);
+      },
+      () => {
+        setError('No se pudo consultar la disponibilidad. Comprueba tu conexión.');
+        setLoadingSlots(false);
+      }
+    );
+    return unsubscribe;
+  }, [form.date, form.time]);
 
-  const sendWhatsApp = () => {
-    window.open(`https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(orderText())}`, '_blank', 'noopener,noreferrer');
+  const update = event => {
+    const { name, value } = event.target;
+    setForm(current => ({ ...current, [name]: value }));
+    setError('');
   };
 
-  const copyOrder = async () => {
-    await navigator.clipboard.writeText(orderText());
-    setNotice('Pedido copiado. Ya puedes pegarlo donde quieras.');
-    setTimeout(() => setNotice(''), 2600);
-  };
+  const submit = async event => {
+    event.preventDefault();
+    if (form.customerName.trim().length < 2) {
+      setError('Escribe un nombre válido.');
+      return;
+    }
+    if (!isValidMobile(form.customerPhone)) {
+      setError('Escribe un móvil español válido de 9 cifras.');
+      return;
+    }
+    if (form.date < dateInputValue(new Date())) {
+      setError('La fecha no puede estar en el pasado.');
+      return;
+    }
+    if (!/^\d{2}:(00|30)$/.test(form.time)) {
+      setError('Selecciona una hora en intervalos de 30 minutos.');
+      return;
+    }
+    if (!Number.isInteger(Number(form.people)) || Number(form.people) < 1 || Number(form.people) > 12) {
+      setError('Selecciona entre 1 y 12 personas.');
+      return;
+    }
+    if (!form.tableId) {
+      setError('Selecciona una mesa libre.');
+      return;
+    }
 
-  const makeOrderImage = async () => {
-    const width = 1080;
-    const height = Math.max(900, 430 + selected.length * 110);
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    const gradient = ctx.createLinearGradient(0, 0, width, height);
-    gradient.addColorStop(0, '#173126');
-    gradient.addColorStop(1, '#070b09');
-    ctx.fillStyle = gradient;
-    ctx.fillRect(0, 0, width, height);
-    ctx.fillStyle = '#62e76f';
-    ctx.font = '700 34px sans-serif';
-    ctx.fillText('URBAN BREW', 80, 90);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '800 64px sans-serif';
-    ctx.fillText('Nuevo pedido', 80, 175);
-    ctx.fillStyle = '#aab6af';
-    ctx.font = '30px sans-serif';
-    ctx.fillText(new Date().toLocaleString('es-ES'), 80, 225);
-    let y = 330;
-    selected.forEach(product => {
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 32px sans-serif';
-      ctx.fillText(`${cart[product.id]} × ${product.name}`, 80, y);
-      ctx.fillStyle = '#62e76f';
-      ctx.textAlign = 'right';
-      ctx.fillText(money.format(product.price * cart[product.id]), 1000, y);
-      ctx.textAlign = 'left';
-      ctx.strokeStyle = 'rgba(255,255,255,.12)';
-      ctx.beginPath();
-      ctx.moveTo(80, y + 35);
-      ctx.lineTo(1000, y + 35);
-      ctx.stroke();
-      y += 110;
-    });
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '700 38px sans-serif';
-    ctx.fillText('TOTAL', 80, y + 50);
-    ctx.fillStyle = '#62e76f';
-    ctx.textAlign = 'right';
-    ctx.font = '800 54px sans-serif';
-    ctx.fillText(money.format(total), 1000, y + 50);
-    ctx.textAlign = 'left';
-
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-    const file = new File([blob], 'pedido-urban-brew.png', { type: 'image/png' });
-    if (navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ title: 'Pedido Urban Brew', text: 'Pedido para Urban Brew', files: [file] });
-    } else {
-      const link = document.createElement('a');
-      link.href = URL.createObjectURL(blob);
-      link.download = 'pedido-urban-brew.png';
-      link.click();
-      URL.revokeObjectURL(link.href);
-      setNotice('Imagen descargada. Ábrela y compártela por WhatsApp.');
-      setTimeout(() => setNotice(''), 3000);
+    setSubmitting(true);
+    setError('');
+    try {
+      const reservation = await createReservation({
+        ...form,
+        customerPhone: normalizePhone(form.customerPhone)
+      });
+      setConfirmation(reservation);
+      notify(`Mesa ${reservation.tableId} reservada correctamente.`);
+    } catch (reservationError) {
+      setError(
+        reservationError.code === 'slot-taken'
+          ? 'Otra persona acaba de reservar esa mesa. El plano ya está actualizado.'
+          : reservationError.message || 'No se pudo completar la reserva.'
+      );
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  if (checkout) return (
-    <main className="shell">
-      <header className="topbar">
-        <button className="icon-button" onClick={() => setCheckout(false)} aria-label="Volver"><ChevronLeft /></button>
-        <div><span className="eyebrow">Urban Brew</span><h1>Tu pedido</h1></div>
-        <ShoppingBag />
-      </header>
-      <section className="checkout-card">
-        {selected.length === 0 ? <p className="empty">Todavía no has añadido nada.</p> : selected.map(product => (
-          <article className="checkout-row" key={product.id}>
-            <img src={product.image} alt="" />
-            <div className="checkout-copy"><strong>{product.name}</strong><span>{cart[product.id]} × {money.format(product.price)}</span></div>
-            <strong>{money.format(product.price * cart[product.id])}</strong>
-            <button className="trash" onClick={() => change(product.id, -cart[product.id])} aria-label={`Eliminar ${product.name}`}><Trash2 size={18} /></button>
-          </article>
-        ))}
-        <div className="total"><span>Total</span><strong>{money.format(total)}</strong></div>
-        <div className="actions">
-          <button className="primary whatsapp" disabled={!count} onClick={sendWhatsApp}><MessageCircle size={20} /> Enviar por WhatsApp</button>
-          <button className="secondary" disabled={!count} onClick={makeOrderImage}><ImageDown size={20} /> Compartir como imagen</button>
-          <button className="secondary" disabled={!count} onClick={copyOrder}><Copy size={20} /> Copiar pedido</button>
-        </div>
-        {notice && <p className="notice">{notice}</p>}
-        <p className="privacy">El pedido se abre en WhatsApp Business dirigido al 660 853 782. No hace falta API.</p>
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="reservation-title">
+        <header className="modal-header">
+          <div>
+            <span className="eyebrow">Miniplano en tiempo real</span>
+            <h2 id="reservation-title">Reservar mesa</h2>
+          </div>
+          <button className="icon-button" onClick={onClose} aria-label="Cerrar reserva">
+            <X />
+          </button>
+        </header>
+
+        {confirmation ? (
+          <div className="success-panel">
+            <CheckCircle2 size={52} />
+            <h3>Reserva confirmada</h3>
+            <p>
+              {confirmation.tableId} · {confirmation.date} a las {confirmation.time} ·{' '}
+              {confirmation.people} {Number(confirmation.people) === 1 ? 'persona' : 'personas'}
+            </p>
+            <button className="primary" onClick={onClose}>Volver a la carta</button>
+          </div>
+        ) : (
+          <form onSubmit={submit}>
+            <div className="slot-controls">
+              <label>
+                Fecha
+                <input
+                  name="date"
+                  type="date"
+                  min={dateInputValue(new Date())}
+                  value={form.date}
+                  onChange={update}
+                  required
+                />
+              </label>
+              <label>
+                Hora
+                <input
+                  name="time"
+                  type="time"
+                  step="1800"
+                  value={form.time}
+                  onChange={update}
+                  required
+                />
+              </label>
+            </div>
+
+            {loadingSlots ? (
+              <p className="loading-line"><LoaderCircle className="spin" /> Consultando mesas…</p>
+            ) : (
+              <TablePicker
+                tables={tables}
+                reservedTables={reservedTables}
+                selected={form.tableId}
+                onSelect={tableId => setForm(current => ({ ...current, tableId }))}
+              />
+            )}
+
+            <div className="legend" aria-label="Leyenda de mesas">
+              <span><i className="free" /> Libre</span>
+              <span><i className="reserved" /> Reservada</span>
+              <span><i className="occupied" /> Ocupada</span>
+            </div>
+
+            <div className="form-grid">
+              <label>
+                Nombre
+                <input
+                  name="customerName"
+                  autoComplete="name"
+                  maxLength="60"
+                  value={form.customerName}
+                  onChange={update}
+                  required
+                />
+              </label>
+              <label>
+                Número de móvil
+                <input
+                  name="customerPhone"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  placeholder="600 000 000"
+                  value={form.customerPhone}
+                  onChange={update}
+                  required
+                />
+              </label>
+              <label>
+                Personas
+                <input
+                  name="people"
+                  type="number"
+                  inputMode="numeric"
+                  min="1"
+                  max="12"
+                  value={form.people}
+                  onChange={update}
+                  required
+                />
+              </label>
+              <label>
+                Mesa seleccionada
+                <input value={form.tableId || 'Selecciona una mesa verde'} readOnly />
+              </label>
+            </div>
+            {error && <p className="form-error" role="alert">{error}</p>}
+            <button className="primary" disabled={submitting || loadingSlots}>
+              {submitting ? <LoaderCircle className="spin" /> : <CalendarDays />}
+              {submitting ? 'Reservando…' : 'Confirmar reserva'}
+            </button>
+          </form>
+        )}
       </section>
-    </main>
+    </div>
   );
+}
+
+export default function App() {
+  const [mode, setMode] = useState('customer');
+  const [view, setView] = useState('menu');
+  const [products, setProducts] = useState([]);
+  const [tables, setTables] = useState([]);
+  const [cart, setCart] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [offline, setOffline] = useState(false);
+  const [dataError, setDataError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [reservationOpen, setReservationOpen] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [committedOrder, setCommittedOrder] = useState(null);
+  const [whatsappOpened, setWhatsappOpened] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [orderForm, setOrderForm] = useState({
+    customerName: '',
+    customerPhone: '',
+    serviceType: 'pickup',
+    tableId: ''
+  });
+  const orderIdRef = useRef(null);
+  const orderPromiseRef = useRef(null);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setDataError('Falta la configuración de Firebase. Revisa las variables VITE_FIREBASE_*.');
+      setLoading(false);
+      return undefined;
+    }
+
+    let productsReady = false;
+    let tablesReady = false;
+    const finishLoading = () => {
+      if (productsReady && tablesReady) setLoading(false);
+    };
+
+    const unsubscribeProducts = subscribeProducts(
+      (nextProducts, fromCache) => {
+        productsReady = true;
+        setProducts(nextProducts);
+        setOffline(fromCache && !navigator.onLine);
+        finishLoading();
+      },
+      () => {
+        setDataError('No se pudo cargar la carta. Inténtalo de nuevo.');
+        setLoading(false);
+      }
+    );
+    const unsubscribeTables = subscribeTables(
+      (nextTables, fromCache) => {
+        tablesReady = true;
+        setTables(nextTables);
+        setOffline(fromCache && !navigator.onLine);
+        finishLoading();
+      },
+      () => {
+        setDataError('No se pudieron cargar las mesas.');
+        setLoading(false);
+      }
+    );
+
+    return () => {
+      unsubscribeProducts();
+      unsubscribeTables();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode === 'waiter') {
+      setOrderForm(current => ({ ...current, serviceType: 'table' }));
+    }
+  }, [mode]);
+
+  useEffect(() => {
+    if (!products.length) return;
+    const adjusted = products.some(product =>
+      product.trackStock && (cart[product.id] || 0) > product.stock
+    );
+    if (!adjusted) return;
+
+    setCart(current => {
+      const next = { ...current };
+      for (const product of products) {
+        if (product.trackStock && (next[product.id] || 0) > product.stock) {
+          if (product.stock > 0) next[product.id] = product.stock;
+          else delete next[product.id];
+        }
+      }
+      return next;
+    });
+    setNotice('El stock cambió desde otro dispositivo. Hemos actualizado tu carrito.');
+  }, [products, cart]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (reservationOpen) setReservationOpen(false);
+      else setView('menu');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [reservationOpen]);
+
+  const selected = useMemo(
+    () => products.filter(product => cart[product.id]),
+    [products, cart]
+  );
+  const count = Object.values(cart).reduce((sum, value) => sum + value, 0);
+  const total = useMemo(
+    () => selected.reduce((sum, product) => sum + product.price * cart[product.id], 0),
+    [selected, cart]
+  );
+
+  const notify = message => {
+    setNotice(message);
+    window.setTimeout(() => setNotice(''), 3500);
+  };
+
+  const changeQuantity = (product, delta) => {
+    setCart(current => {
+      const currentQuantity = current[product.id] || 0;
+      const max = product.trackStock ? product.stock : 20;
+      const nextQuantity = Math.max(0, Math.min(max, currentQuantity + delta));
+      if (delta > 0 && currentQuantity >= max) {
+        notify(product.trackStock ? 'No quedan más unidades disponibles.' : 'Máximo 20 unidades por producto.');
+        return current;
+      }
+      const next = { ...current, [product.id]: nextQuantity };
+      if (!nextQuantity) delete next[product.id];
+      setCommittedOrder(null);
+      orderIdRef.current = null;
+      return next;
+    });
+  };
+
+  const openCheckout = () => {
+    setCommittedOrder(null);
+    setFormError('');
+    window.history.pushState({ screen: 'checkout' }, '');
+    setView('checkout');
+  };
+
+  const backToMenu = () => {
+    if (view === 'checkout') window.history.back();
+    else setView('menu');
+  };
+
+  const openReservation = () => {
+    window.history.pushState({ screen: 'reservation' }, '');
+    setReservationOpen(true);
+  };
+
+  const closeReservation = () => {
+    if (reservationOpen) window.history.back();
+  };
+
+  const updateOrderForm = event => {
+    const { name, value } = event.target;
+    setOrderForm(current => ({ ...current, [name]: value }));
+    setFormError('');
+  };
+
+  const validateOrder = () => {
+    if (!count) return 'Añade al menos un producto.';
+    if (orderForm.customerName.trim().length < 2) return 'Escribe un nombre válido.';
+    if (!isValidMobile(orderForm.customerPhone)) return 'Escribe un móvil español válido de 9 cifras.';
+    if ((mode === 'waiter' || orderForm.serviceType === 'table') && !orderForm.tableId) {
+      return 'Selecciona una mesa.';
+    }
+    return '';
+  };
+
+  const openExistingWhatsApp = order => {
+    const popup = window.open(whatsappUrl(order), '_blank', 'noopener,noreferrer');
+    setWhatsappOpened(Boolean(popup));
+    if (!popup) notify('El navegador bloqueó la ventana. Pulsa “Abrir WhatsApp”.');
+  };
+
+  const confirmAndOpenWhatsApp = async () => {
+    const validation = validateOrder();
+    if (validation) {
+      setFormError(validation);
+      return;
+    }
+    if (committedOrder) {
+      openExistingWhatsApp(committedOrder);
+      return;
+    }
+    if (orderPromiseRef.current) return;
+
+    const pendingWindow = window.open('', '_blank');
+    setProcessing(true);
+    setFormError('');
+    if (!orderIdRef.current) orderIdRef.current = createOrderId();
+
+    const task = commitOrder({
+      cart,
+      products,
+      customerName: orderForm.customerName,
+      customerPhone: orderForm.customerPhone,
+      serviceType: mode === 'waiter' ? 'table' : orderForm.serviceType,
+      tableId: orderForm.tableId,
+      source: mode,
+      orderId: orderIdRef.current
+    });
+    orderPromiseRef.current = task;
+
+    try {
+      const order = await task;
+      setCommittedOrder(order);
+      setCart({});
+      if (pendingWindow) {
+        pendingWindow.opener = null;
+        pendingWindow.location.replace(whatsappUrl(order));
+        setWhatsappOpened(true);
+      } else {
+        setWhatsappOpened(false);
+        notify('Pedido guardado. Pulsa “Abrir WhatsApp” para continuar.');
+      }
+    } catch (orderError) {
+      pendingWindow?.close();
+      if (orderError.code === 'stock-changed') {
+        setCart(current => {
+          const next = { ...current };
+          if (orderError.available > 0) next[orderError.productId] = orderError.available;
+          else delete next[orderError.productId];
+          return next;
+        });
+      }
+      setFormError(orderError.message || 'No se pudo confirmar el pedido.');
+    } finally {
+      setProcessing(false);
+      orderPromiseRef.current = null;
+    }
+  };
+
+  const copyCommittedOrder = async () => {
+    if (!committedOrder) return;
+    try {
+      await copyText(buildOrderText(committedOrder));
+      notify('Pedido copiado.');
+    } catch {
+      setFormError('No se pudo copiar automáticamente. Abre WhatsApp y copia el texto allí.');
+    }
+  };
+
+  const startAnotherOrder = () => {
+    setCommittedOrder(null);
+    setWhatsappOpened(false);
+    orderIdRef.current = null;
+    setView('menu');
+    window.history.back();
+  };
+
+  if (loading) {
+    return (
+      <main className="shell centered">
+        <LoaderCircle className="spin hero-loader" />
+        <h1>CAFETERÍA XIMOSAI</h1>
+        <p>Cargando la carta en tiempo real…</p>
+      </main>
+    );
+  }
+
+  if (dataError && !products.length) {
+    return (
+      <main className="shell centered error-screen">
+        <WifiOff size={48} />
+        <h1>No podemos cargar la carta</h1>
+        <p>{dataError}</p>
+        <button className="primary" onClick={() => window.location.reload()}>Reintentar</button>
+      </main>
+    );
+  }
+
+  if (view === 'checkout') {
+    return (
+      <main className="shell">
+        <header className="topbar">
+          <button className="icon-button" onClick={backToMenu} aria-label="Volver a la carta">
+            <ChevronLeft />
+          </button>
+          <div>
+            <span className="eyebrow">CAFETERÍA XIMOSAI</span>
+            <h1>Tu pedido</h1>
+          </div>
+          <ShoppingBag />
+        </header>
+
+        {mode === 'waiter' && <div className="waiter-banner">MODO CAMARERO</div>}
+
+        <section className="checkout-card">
+          {committedOrder ? (
+            <div className="success-panel order-success">
+              <CheckCircle2 size={52} />
+              <span className="eyebrow">{committedOrder.orderCode}</span>
+              <h2>Pedido guardado</h2>
+              <p>
+                El stock ya se ha descontado una sola vez.
+                {whatsappOpened ? ' WhatsApp está preparado.' : ' Abre WhatsApp para continuar.'}
+              </p>
+              {formError && <p className="form-error" role="alert">{formError}</p>}
+              <div className="actions">
+                <a
+                  className="primary whatsapp"
+                  href={whatsappUrl(committedOrder)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setWhatsappOpened(true)}
+                >
+                  <MessageCircle /> Abrir WhatsApp
+                </a>
+                <button className="secondary" onClick={copyCommittedOrder}>
+                  <Copy /> Copiar pedido
+                </button>
+                <button className="secondary" onClick={startAnotherOrder}>
+                  <Plus /> Hacer otro pedido
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {selected.length === 0 ? (
+                <p className="empty">Todavía no has añadido nada.</p>
+              ) : selected.map(product => (
+                <article className="checkout-row" key={product.id}>
+                  <img src={product.imageUrl} alt="" />
+                  <div className="checkout-copy">
+                    <strong>{product.name}</strong>
+                    <span>{cart[product.id]} × {money.format(product.price)}</span>
+                  </div>
+                  <strong>{money.format(product.price * cart[product.id])}</strong>
+                  <button
+                    className="trash"
+                    onClick={() => changeQuantity(product, -cart[product.id])}
+                    aria-label={`Eliminar ${product.name}`}
+                  >
+                    <Trash2 size={18} />
+                  </button>
+                </article>
+              ))}
+
+              <div className="total"><span>Total</span><strong>{money.format(total)}</strong></div>
+
+              <section className="order-form" aria-labelledby="order-details">
+                <h2 id="order-details">Datos del pedido</h2>
+                <div className="form-grid">
+                  <label>
+                    Nombre
+                    <input
+                      name="customerName"
+                      autoComplete="name"
+                      maxLength="60"
+                      value={orderForm.customerName}
+                      onChange={updateOrderForm}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Número de móvil
+                    <input
+                      name="customerPhone"
+                      type="tel"
+                      inputMode="tel"
+                      autoComplete="tel"
+                      placeholder="600 000 000"
+                      value={orderForm.customerPhone}
+                      onChange={updateOrderForm}
+                      required
+                    />
+                  </label>
+                </div>
+
+                {mode === 'customer' ? (
+                  <fieldset className="service-options">
+                    <legend>Tipo de servicio</legend>
+                    <label>
+                      <input
+                        type="radio"
+                        name="serviceType"
+                        value="table"
+                        checked={orderForm.serviceType === 'table'}
+                        onChange={updateOrderForm}
+                      />
+                      <UtensilsCrossed /> Consumir en mesa
+                    </label>
+                    <label>
+                      <input
+                        type="radio"
+                        name="serviceType"
+                        value="pickup"
+                        checked={orderForm.serviceType === 'pickup'}
+                        onChange={updateOrderForm}
+                      />
+                      <ShoppingBag /> Recoger en el local
+                    </label>
+                  </fieldset>
+                ) : (
+                  <p className="waiter-help">El camarero debe elegir la mesa del pedido.</p>
+                )}
+
+                {(mode === 'waiter' || orderForm.serviceType === 'table') && (
+                  <div className="order-table-picker">
+                    <h3>Selecciona la mesa</h3>
+                    <TablePicker
+                      tables={tables}
+                      reservedTables={new Set()}
+                      selected={orderForm.tableId}
+                      onSelect={tableId => setOrderForm(current => ({ ...current, tableId }))}
+                      compact
+                    />
+                  </div>
+                )}
+              </section>
+
+              {formError && <p className="form-error" role="alert">{formError}</p>}
+              <div className="actions">
+                <button
+                  className="primary whatsapp"
+                  disabled={!count || processing}
+                  onClick={confirmAndOpenWhatsApp}
+                >
+                  {processing ? <LoaderCircle className="spin" /> : <MessageCircle />}
+                  {processing ? 'Confirmando stock…' : 'Confirmar y abrir WhatsApp'}
+                </button>
+                <button className="secondary" disabled>
+                  <Copy /> Copiar pedido (disponible al confirmar)
+                </button>
+              </div>
+              <p className="privacy">
+                Al confirmar, Firestore crea el pedido y descuenta el stock de forma atómica.
+                WhatsApp se abre dirigido al 660 853 782.
+              </p>
+            </>
+          )}
+        </section>
+        {notice && <div className="toast" role="status">{notice}</div>}
+      </main>
+    );
+  }
 
   return (
     <main className="shell">
       <header className="hero">
-        <div className="brand"><span className="dot" /> Urban Brew</div>
-        <div className="hero-copy"><span className="eyebrow">Carta digital</span><h1>Desayuno & Snacks</h1><p>Recién preparados para tu energía diaria.</p></div>
+        <div className="brand"><span className="dot" /> CAFETERÍA XIMOSAI</div>
+        <div className="mode-switch" aria-label="Seleccionar modo">
+          <button
+            className={mode === 'customer' ? 'active' : ''}
+            onClick={() => setMode('customer')}
+          >
+            <Coffee /> Cliente
+          </button>
+          <button
+            className={mode === 'waiter' ? 'active' : ''}
+            onClick={() => setMode('waiter')}
+          >
+            <UtensilsCrossed /> Camarero
+          </button>
+        </div>
+        {mode === 'waiter' && <div className="waiter-banner">MODO CAMARERO</div>}
+        {offline && <p className="offline"><WifiOff /> Sin conexión: mostrando datos guardados.</p>}
+        <div className="hero-copy">
+          <span className="eyebrow">{sourceLabel(mode)} · Carta digital</span>
+          <h1>Desayunos y algo más</h1>
+          <p>Recién preparados para disfrutar en el local o recoger.</p>
+        </div>
+        {mode === 'customer' && (
+          <button className="reserve-button" onClick={openReservation}>
+            <CalendarDays /> Reservar mesa
+          </button>
+        )}
       </header>
-      <section className="grid">
+
+      <section className="grid" aria-label="Carta">
         {products.map(product => {
           const quantity = cart[product.id] || 0;
-          return <article className="product" key={product.id}>
-            <div className="image-wrap"><img src={product.image} alt={product.name} loading="lazy" /><span>Disponible</span></div>
-            <div className="product-body"><h2>{product.name}</h2><p>{product.description}</p><div className="product-footer"><strong>{money.format(product.price)}</strong><div className="stepper"><button onClick={() => change(product.id, -1)} disabled={!quantity}><Minus size={16} /></button><span>{quantity}</span><button className="add" onClick={() => change(product.id, 1)}><Plus size={18} /></button></div></div></div>
-          </article>;
+          const soldOut = product.trackStock && product.stock <= 0;
+          return (
+            <article className={`product ${soldOut ? 'sold-out' : ''}`} key={product.id}>
+              <div className="image-wrap">
+                <img src={product.imageUrl} alt={product.name} loading="lazy" />
+                {product.trackStock && (
+                  <span className={soldOut ? 'stock sold-out' : 'stock'}>
+                    {soldOut ? 'Agotado' : `${product.stock} disponibles`}
+                  </span>
+                )}
+              </div>
+              <div className="product-body">
+                <div className="category">{product.category === 'food' ? 'Comida' : 'Bebida'}</div>
+                <h2>{product.name}</h2>
+                <p>{product.description}</p>
+                <div className="product-footer">
+                  <strong>{money.format(product.price)}</strong>
+                  <div className="stepper">
+                    <button
+                      onClick={() => changeQuantity(product, -1)}
+                      disabled={!quantity}
+                      aria-label={`Quitar ${product.name}`}
+                    >
+                      <Minus size={16} />
+                    </button>
+                    <span>{quantity}</span>
+                    <button
+                      className="add"
+                      onClick={() => changeQuantity(product, 1)}
+                      disabled={soldOut || (product.trackStock && quantity >= product.stock)}
+                      aria-label={`Añadir ${product.name}`}
+                    >
+                      <Plus size={18} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </article>
+          );
         })}
       </section>
-      <footer className="cartbar"><div><span>Tu pedido</span><strong>{money.format(total)}</strong></div><button onClick={() => setCheckout(true)} disabled={!count}>Ver pedido <span>{count}</span></button></footer>
+
+      <footer className="cartbar">
+        <div>
+          <span>{mode === 'waiter' ? 'Pedido de camarero' : 'Tu pedido'}</span>
+          <strong>{money.format(total)}</strong>
+        </div>
+        <button onClick={openCheckout} disabled={!count}>
+          Ver pedido <span>{count}</span>
+        </button>
+      </footer>
+
+      {reservationOpen && (
+        <ReservationModal
+          tables={tables}
+          onClose={closeReservation}
+          notify={notify}
+        />
+      )}
+      {notice && <div className="toast" role="status">{notice}</div>}
     </main>
   );
 }
