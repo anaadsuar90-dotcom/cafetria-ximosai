@@ -6,14 +6,22 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "test": "node --test src/*.test.js",
+    "test:rules:unit": "node --test tests/firestore.rules.test.js",
+    "test:rules": "firebase emulators:exec --project cafeteria-ximosai --only firestore \"node --test tests/firestore.rules.test.js\"",
+    "seed:firestore": "node --env-file=.env.local scripts/seed-firestore.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
-    "vite": "latest",
+    "firebase": "^12.16.0",
+    "lucide-react": "latest",
     "react": "latest",
     "react-dom": "latest",
-    "lucide-react": "latest"
+    "vite": "latest"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^5.0.1",
+    "firebase-tools": "^15.24.0"
+  }
 }
