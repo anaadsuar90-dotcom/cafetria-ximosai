@@ -1,103 +1,84 @@
-# Plan Firebase — CAFETERÍA XIMOSAI
+# Firebase — CAFETERÍA XIMOSAI
 
-## Objetivo
+## Estado desplegado
 
-Compartir stock, pedidos, mesas y reservas entre todos los móviles, manteniendo la web en Vercel y dejando preparada una futura administración mediante ChatGPT/Codex.
+- Proyecto: `cafeteria-ximosai`
+- Plan: Spark, sin facturación Blaze
+- Firestore: Native/Standard, base `(default)`
+- Región: `europe-southwest1` (Madrid)
+- Firebase Hosting: no utilizado; la web se sirve desde Vercel
+- Analytics y Gemini: desactivados
 
-## Colecciones propuestas
+## Modelo
 
-### `products`
+### `products/{productId}`
 
-- `id`
-- `name`
-- `category`: `food` o `drink`
-- `price`
-- `imageUrl`
-- `active`
-- `stockControlled`
-- `stock`
-- `updatedAt`
+Catálogo público activo. Incluye `name`, `description`, `category`, `price`,
+`imageUrl`, `active`, `trackStock`, `stock`, `initialStock`, `createdAt` y
+`updatedAt`. La comida empieza en 20; Café y Manzanilla usan
+`trackStock: false` y `stock: null`.
 
-Stock inicial de los productos de comida: 20. Las bebidas tendrán `stockControlled: false`.
+### `orders/{orderId}`
 
-### `orders`
+Documento privado con nombre, teléfono, origen (`customer` o `waiter`),
+servicio, mesa, líneas, cantidades, total, deltas de stock, fechas y estado
+`whatsapp_pending`.
 
-- `status`: `pending`, `confirmed`, `cancelled`, `completed`
-- `source`: `customer` o `waiter`
-- `tableId` o `pickup`
-- `customerName`
-- `customerPhone`
-- `items`
-- `total`
-- `createdAt`
-- `whatsappOpenedAt`
+### `stockCommits/{orderId}`
 
-### `tables`
+Comprobante privado creado en la misma transacción que el pedido. Las reglas lo
+usan para demostrar que cada descenso corresponde exactamente a ese pedido.
 
-Documentos: `T1`, `T2`, `I1`, `I2`.
+### `tables/{tableId}`
 
-- `zone`: `terrace` o `inside`
-- `status`: `free`, `reserved`, `occupied`
-- `reservationId`
-- `updatedAt`
+T1 y T2 en terraza; I1 e I2 en interior. Estados: `free`, `reserved` u
+`occupied`.
 
-### `reservations`
+### `reservationSlots/{slotKey}`
 
-- `tableId`
-- `name`
-- `phone`
-- `date`
-- `time`
-- `people`
-- `status`
-- `createdAt`
+Índice público sin PII para que todos los móviles vean disponibilidad en tiempo
+real. La clave es `MESA_YYYY-MM-DD_HH-MM`.
 
-## Flujo seguro de pedido
+### `reservations/{slotKey}`
 
-1. El usuario añade productos localmente al carrito.
-2. Al confirmar, una operación atómica verifica las existencias.
-3. Se crea el pedido y se descuenta el stock en la misma operación.
-4. Solo tras confirmarse en Firestore se abre WhatsApp con el pedido preparado.
-5. Si no hay stock suficiente, no se abre WhatsApp y se actualiza la carta.
+Detalle privado con nombre, móvil y número de personas. Se crea atómicamente
+con su `reservationSlots`.
 
-Abrir WhatsApp no confirma que el usuario haya pulsado «Enviar». Por ello, inicialmente el pedido quedará como `confirmed_whatsapp_opened`; más adelante el administrador podrá cancelarlo y reponer stock si fuera necesario.
+## Seguridad y privacidad
 
-## Seguridad
+Las reglas desplegadas:
 
-- La configuración pública del SDK web no se considera una contraseña, pero nunca se debe incluir una clave de cuenta de servicio en el frontend.
-- Escrituras sensibles mediante Cloud Functions o reglas estrictas.
-- Administrador y camarero con Firebase Authentication y roles personalizados en una fase posterior.
-- App Check recomendado antes de uso real.
+- permiten consultar únicamente catálogo/mesas activos y slots sin PII;
+- deniegan toda lectura pública de pedidos, comprobantes y reservas privadas;
+- validan esquemas cerrados, tipos, longitudes y valores permitidos;
+- comparan nombre y precio de cada línea con el catálogo;
+- solo permiten reducir stock, nunca aumentarlo, y únicamente dentro del commit
+  del pedido correspondiente;
+- bloquean actualizaciones y borrados públicos;
+- impiden crear dos reservas para la misma mesa y franja.
 
-## Variables de Vercel
+La carta no requiere login. Esta decisión permite pedir y reservar, pero deja
+pendiente la protección frente a automatización maliciosa. App Check ayuda a
+reducir tráfico no legítimo, aunque no sustituye la autorización. Para una
+operación amplia se recomienda mover las escrituras a un backend confiable,
+añadir control de abuso y habilitar Authentication con roles.
 
-```text
-VITE_FIREBASE_API_KEY=
-VITE_FIREBASE_AUTH_DOMAIN=
-VITE_FIREBASE_PROJECT_ID=
-VITE_FIREBASE_STORAGE_BUCKET=
-VITE_FIREBASE_MESSAGING_SENDER_ID=
-VITE_FIREBASE_APP_ID=
-```
+Consulta la evaluación completa en
+[`FIRESTORE_RULES_AUDIT.md`](FIRESTORE_RULES_AUDIT.md).
 
-## Próxima ejecución
-
-1. Crear proyecto en Firebase Console.
-2. Registrar una aplicación web.
-3. Crear Firestore.
-4. Elegir ubicación europea adecuada.
-5. Facilitar únicamente el bloque público de configuración web.
-6. Añadir variables a Vercel.
-7. Implementar colecciones, reglas, transacción de stock y reservas.
-8. Probar desde dos móviles distintos.
-
-## Herramientas de agentes
-
-Usar el repositorio oficial `firebase/agent-skills`. Para Codex:
+## Operación
 
 ```bash
-codex plugin marketplace add firebase/skills
-codex plugin add firebase@firebase
+pnpm run seed:firestore
+pnpm run test:rules
+pnpm exec firebase deploy --only firestore --project cafeteria-ximosai
 ```
 
-El repositorio `google/mcp` es un índice de servidores MCP de Google. Para esta aplicación interesan principalmente Firestore, Firebase Agent Skills y, en una fase futura, Cloud Run si se crea un MCP remoto propio.
+La semilla solo crea documentos ausentes. No restablece stock ni sobrescribe
+mesas existentes.
+
+## Próxima fase
+
+El panel administrativo deberá usar Firebase Authentication y autorización por
+rol para ver PII, reponer o corregir stock, cancelar pedidos con devolución,
+completar pedidos, gestionar reservas y cambiar el estado de las mesas.
