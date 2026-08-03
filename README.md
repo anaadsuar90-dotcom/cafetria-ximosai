@@ -1,8 +1,8 @@
 # CAFETERÍA XIMOSAI
 
-Carta digital móvil para clientes y camareros, con catálogo, stock y reservas
-en tiempo real mediante Firebase Firestore. La web se despliega en Vercel; no
-usa Firebase Hosting.
+Carta digital móvil para clientes y camareros, con catálogo, stock y reservas.
+Puede funcionar con Google Sheets como panel y base de datos visible, o con
+Firebase Firestore como alternativa. La web se despliega en Vercel.
 
 ## Funcionalidad
 
@@ -30,8 +30,16 @@ copy .env.example .env.local
 pnpm run dev
 ```
 
-Completa `.env.local` con la configuración pública de la aplicación web de
-Firebase. No añadas cuentas de servicio ni claves privadas.
+Para utilizar Google Sheets, publica el proyecto incluido en [`apps-script/`](apps-script/README.md)
+y añade su URL a `.env.local`:
+
+```text
+VITE_SHEETS_API_URL=https://script.google.com/macros/s/.../exec
+```
+
+Cuando esta variable existe, la aplicación utiliza Google Sheets. Si está
+vacía, mantiene el funcionamiento anterior con Firebase. No añadas cuentas de
+servicio ni claves privadas.
 
 Variables:
 
@@ -67,6 +75,18 @@ durante el envío para evitar dobles descuentos.
 
 La reserva usa otra transacción. El ID combina mesa, fecha y hora, de modo que
 dos clientes no pueden reservar la misma mesa y franja.
+
+## Google Sheets
+
+La hoja nativa `Gestión Cafetería XIMOSAI` contiene Productos, Pedidos, Mesas,
+Reservas, Resumen diario y Configuración. Apps Script actúa como API y usa un
+bloqueo durante pedidos y reservas para evitar dos descuentos de stock o dos
+reservas simultáneas.
+
+- Los cambios de precio, stock o disponibilidad se hacen en la hoja.
+- Los pedidos y reservas se añaden automáticamente a sus pestañas.
+- Firebase permanece disponible como respaldo durante la transición.
+- La hoja no debe publicarse ni compartirse de forma pública.
 
 Semilla y reglas:
 
