@@ -17,15 +17,16 @@ import {
   WifiOff,
   X
 } from 'lucide-react';
-import { isFirebaseConfigured } from './firebase.js';
 import {
   commitOrder,
   createOrderId,
   createReservation,
+  dataSource,
+  isDataConfigured,
   subscribeProducts,
   subscribeReservationSlots,
   subscribeTables
-} from './firebaseData.js';
+} from './dataProvider.js';
 import {
   buildOrderText,
   dateInputValue,
@@ -336,8 +337,8 @@ export default function App() {
   const orderPromiseRef = useRef(null);
 
   useEffect(() => {
-    if (!isFirebaseConfigured) {
-      setDataError('Falta la configuración de Firebase. Revisa las variables VITE_FIREBASE_*.');
+    if (!isDataConfigured) {
+      setDataError('Falta configurar Google Sheets o Firebase.');
       setLoading(false);
       return undefined;
     }
@@ -570,7 +571,7 @@ export default function App() {
       <main className="shell centered">
         <LoaderCircle className="spin hero-loader" />
         <h1>CAFETERÍA XIMOSAI</h1>
-        <p>Cargando la carta en tiempo real…</p>
+        <p>Cargando la carta…</p>
       </main>
     );
   }
@@ -741,7 +742,9 @@ export default function App() {
                 </button>
               </div>
               <p className="privacy">
-                Al confirmar, Firestore crea el pedido y descuenta el stock de forma atómica.
+                {dataSource === 'google-sheets'
+                  ? 'Al confirmar, Google Sheets registra el pedido y descuenta el stock con bloqueo de seguridad. '
+                  : 'Al confirmar, Firestore crea el pedido y descuenta el stock de forma atómica. '}
                 WhatsApp se abre dirigido al 660 853 782.
               </p>
             </>
