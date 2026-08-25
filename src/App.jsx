@@ -3,6 +3,7 @@ import {
   CalendarDays,
   CheckCircle2,
   ChevronLeft,
+  CircleHelp,
   Coffee,
   Copy,
   LoaderCircle,
@@ -99,6 +100,81 @@ function TablePicker({ tables, reservedTables, selected, onSelect, compact = fal
           </div>
         </section>
       ))}
+    </div>
+  );
+}
+
+function HelpButton({ onClick }) {
+  return (
+    <button className="help-fab" type="button" onClick={onClick}>
+      <CircleHelp aria-hidden="true" />
+      <span>Cómo funciona</span>
+    </button>
+  );
+}
+
+function HelpModal({ onClose, onReserve }) {
+  return (
+    <div className="modal-backdrop" role="presentation">
+      <section className="modal help-modal" role="dialog" aria-modal="true" aria-labelledby="help-title">
+        <header className="modal-header">
+          <div>
+            <span className="eyebrow">Guía rápida</span>
+            <h2 id="help-title">Cómo funciona</h2>
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Cerrar instrucciones">
+            <X />
+          </button>
+        </header>
+
+        <p className="help-intro">
+          Usa esta web desde cualquier móvil, tableta u ordenador. No necesitas instalar nada:
+          abre la carta, haz tu pedido o consulta las mesas disponibles en tiempo real.
+        </p>
+
+        <div className="help-grid">
+          <section className="help-section" aria-labelledby="order-guide-title">
+            <div className="help-section-title">
+              <ShoppingBag aria-hidden="true" />
+              <div>
+                <span className="eyebrow">Pedir</span>
+                <h3 id="order-guide-title">Haz un pedido</h3>
+              </div>
+            </div>
+            <ol className="guide-steps">
+              <li><span>1</span><div><strong>Elige el modo.</strong><p>Cliente para pedir o Camarero para atender una mesa.</p></div></li>
+              <li><span>2</span><div><strong>Añade productos.</strong><p>Pulsa + en la carta y revisa las unidades disponibles.</p></div></li>
+              <li><span>3</span><div><strong>Revisa “Tu pedido”.</strong><p>Escribe tu nombre, móvil y elige mesa o recogida.</p></div></li>
+              <li><span>4</span><div><strong>Confirma.</strong><p>Se abrirá WhatsApp con el pedido listo para enviar.</p></div></li>
+            </ol>
+          </section>
+
+          <section className="help-section reservation-guide" aria-labelledby="reservation-guide-title">
+            <div className="help-section-title">
+              <CalendarDays aria-hidden="true" />
+              <div>
+                <span className="eyebrow">Reservar</span>
+                <h3 id="reservation-guide-title">Reserva una mesa</h3>
+              </div>
+            </div>
+            <ol className="guide-steps">
+              <li><span>1</span><div><strong>Abre la reserva.</strong><p>Pulsa el botón de abajo desde cualquier parte de la aplicación.</p></div></li>
+              <li><span>2</span><div><strong>Elige fecha y hora.</strong><p>La disponibilidad se actualiza automáticamente.</p></div></li>
+              <li><span>3</span><div><strong>Selecciona una mesa verde.</strong><p>Verde: libre · Amarillo: reservada · Rojo: ocupada.</p></div></li>
+              <li><span>4</span><div><strong>Completa tus datos.</strong><p>Indica nombre, móvil y número de personas.</p></div></li>
+              <li><span>5</span><div><strong>Confirma la reserva.</strong><p>Verás en pantalla la mesa, el día y la hora confirmados.</p></div></li>
+            </ol>
+            <button className="primary help-reserve" type="button" onClick={onReserve}>
+              <CalendarDays /> Reservar una mesa ahora
+            </button>
+          </section>
+        </div>
+
+        <p className="help-note">
+          <MapPin aria-hidden="true" /> Para reservar necesitas conexión a internet. Si una mesa deja
+          de estar libre mientras completas los datos, el plano se actualizará para que elijas otra.
+        </p>
+      </section>
     </div>
   );
 }
@@ -215,6 +291,12 @@ function ReservationModal({ tables, onClose, notify }) {
           </div>
         ) : (
           <form onSubmit={submit}>
+            <ol className="reservation-progress" aria-label="Pasos para reservar">
+              <li><span>1</span> Fecha y hora</li>
+              <li><span>2</span> Mesa verde</li>
+              <li><span>3</span> Datos y confirmar</li>
+            </ol>
+
             <div className="slot-controls">
               <label>
                 Fecha
@@ -323,6 +405,7 @@ export default function App() {
   const [dataError, setDataError] = useState('');
   const [notice, setNotice] = useState('');
   const [reservationOpen, setReservationOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [committedOrder, setCommittedOrder] = useState(null);
   const [storageStatus, setStorageStatus] = useState('idle');
@@ -410,13 +493,15 @@ export default function App() {
   }, [products, cart]);
 
   useEffect(() => {
-    const onPopState = () => {
-      if (reservationOpen) setReservationOpen(false);
-      else setView('menu');
+    const onPopState = event => {
+      const screen = event.state?.screen;
+      setHelpOpen(screen === 'help');
+      setReservationOpen(screen === 'reservation');
+      setView(screen === 'checkout' ? 'checkout' : 'menu');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [reservationOpen]);
+  }, []);
 
   const selected = useMemo(
     () => products.filter(product => cart[product.id]),
@@ -470,6 +555,22 @@ export default function App() {
 
   const closeReservation = () => {
     if (reservationOpen) window.history.back();
+  };
+
+  const openHelp = () => {
+    window.history.pushState({ screen: 'help' }, '');
+    setHelpOpen(true);
+  };
+
+  const closeHelp = () => {
+    if (helpOpen) window.history.back();
+  };
+
+  const reserveFromHelp = () => {
+    window.history.replaceState({ screen: 'reservation' }, '');
+    setHelpOpen(false);
+    setView('menu');
+    setReservationOpen(true);
   };
 
   const updateOrderForm = event => {
@@ -782,6 +883,8 @@ export default function App() {
             </>
           )}
         </section>
+        <HelpButton onClick={openHelp} />
+        {helpOpen && <HelpModal onClose={closeHelp} onReserve={reserveFromHelp} />}
         {notice && <div className="toast" role="status">{notice}</div>}
       </main>
     );
@@ -874,6 +977,8 @@ export default function App() {
         </button>
       </footer>
 
+      <HelpButton onClick={openHelp} />
+
       {reservationOpen && (
         <ReservationModal
           tables={tables}
@@ -881,6 +986,7 @@ export default function App() {
           notify={notify}
         />
       )}
+      {helpOpen && <HelpModal onClose={closeHelp} onReserve={reserveFromHelp} />}
       {notice && <div className="toast" role="status">{notice}</div>}
     </main>
   );
