@@ -32,6 +32,78 @@ export const createSlotKey = (tableId, date, time) =>
 export const createOrderCode = orderId =>
   `CX-${orderId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toUpperCase()}`;
 
+export function createOrderId() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, byte => alphabet[byte % alphabet.length]).join('');
+}
+
+const roundMoney = value => Math.round((value + Number.EPSILON) * 100) / 100;
+
+export function buildOrderDraft({
+  cart,
+  products,
+  customerName,
+  customerPhone,
+  serviceType,
+  tableId,
+  source,
+  orderId
+}) {
+  const quantities = Object.fromEntries(products.map(product => [product.id, 0]));
+  const stockDeltas = Object.fromEntries(
+    products.filter(product => product.trackStock).map(product => [product.id, 0])
+  );
+  const items = products
+    .filter(product => Number(cart[product.id]) > 0)
+    .map(product => {
+      const quantity = Number(cart[product.id]);
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+        throw new Error('La cantidad solicitada no es válida.');
+      }
+      if (product.trackStock && Number(product.stock) < quantity) {
+        const error = new Error(`Solo quedan ${Math.max(0, Number(product.stock) || 0)} unidades de ${product.name}.`);
+        error.code = 'stock-changed';
+        error.productId = product.id;
+        error.available = Math.max(0, Number(product.stock) || 0);
+        throw error;
+      }
+      quantities[product.id] = quantity;
+      if (product.trackStock) stockDeltas[product.id] = quantity;
+      return {
+        productId: product.id,
+        name: product.name,
+        quantity,
+        unitPrice: Number(product.price),
+        subtotal: roundMoney(Number(product.price) * quantity),
+        trackStock: Boolean(product.trackStock)
+      };
+    });
+
+  if (!items.length) throw new Error('El pedido está vacío.');
+  const now = new Date().toISOString();
+  return {
+    id: orderId,
+    orderCode: createOrderCode(orderId),
+    source,
+    serviceType,
+    tableId: serviceType === 'table' ? tableId : null,
+    customerName: customerName.trim(),
+    customerPhone: normalizePhone(customerPhone),
+    items,
+    total: roundMoney(items.reduce((sum, item) => sum + item.subtotal, 0)),
+    status: 'whatsapp_pending',
+    stockCommitted: false,
+    stockDeltas,
+    quantities,
+    whatsappOpenedAt: now,
+    createdAt: now,
+    updatedAt: now,
+    storage: 'google_sheets'
+  };
+}
+
 export function buildOrderText(order) {
   const source = order.source === 'waiter' ? 'Camarero' : 'Cliente';
   const service = order.serviceType === 'table'

@@ -114,6 +114,71 @@ async function commitValidOrder(id = orderId) {
   });
 }
 
+function validOrderForProducts(ids, id) {
+  const selected = INITIAL_PRODUCTS.filter(product => ids.includes(product.id));
+  const quantities = Object.fromEntries(INITIAL_PRODUCTS.map(product => [product.id, 0]));
+  const stockDeltas = Object.fromEntries(
+    INITIAL_PRODUCTS.filter(product => product.trackStock).map(product => [product.id, 0])
+  );
+  const items = selected.map(product => {
+    quantities[product.id] = 1;
+    if (product.trackStock) stockDeltas[product.id] = 1;
+    return {
+      productId: product.id,
+      name: product.name,
+      quantity: 1,
+      unitPrice: product.price,
+      subtotal: product.price,
+      trackStock: product.trackStock
+    };
+  });
+
+  return {
+    id,
+    orderCode: `CX-${id.slice(0, 6).toUpperCase()}`,
+    source: 'customer',
+    serviceType: 'pickup',
+    tableId: null,
+    customerName: 'Ana',
+    customerPhone: '600000000',
+    items,
+    total: items.reduce((sum, item) => sum + item.subtotal, 0),
+    status: 'whatsapp_pending',
+    stockCommitted: true,
+    stockDeltas,
+    quantities,
+    whatsappOpenedAt: serverTimestamp(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  };
+}
+
+async function commitProducts(ids, id) {
+  return runTransaction(db, async transaction => {
+    const selected = INITIAL_PRODUCTS.filter(product => ids.includes(product.id));
+    const snapshots = await Promise.all(
+      selected.map(product => transaction.get(doc(db, 'products', product.id)))
+    );
+    snapshots.forEach((snapshot, index) => {
+      const product = selected[index];
+      if (!product.trackStock) return;
+      transaction.update(snapshot.ref, {
+        stock: snapshot.data().stock - 1,
+        lastOrderId: id,
+        updatedAt: serverTimestamp()
+      });
+    });
+    const order = validOrderForProducts(ids, id);
+    transaction.set(doc(db, 'orders', id), order);
+    transaction.set(doc(db, 'stockCommits', id), {
+      id,
+      orderId: id,
+      stockDeltas: order.stockDeltas,
+      createdAt: serverTimestamp()
+    });
+  });
+}
+
 before(async () => {
   environment = await initializeTestEnvironment({
     projectId: 'cafeteria-ximosai',
@@ -149,6 +214,26 @@ test('confirma stock y pedido una sola vez en una transacción', async () => {
   await assertFails(commitValidOrder());
   const afterReplay = await assertSucceeds(getDoc(doc(db, 'products', 'coca_tomate')));
   assert.equal(afterReplay.data().stock, 19);
+});
+
+test('diagnostica el límite de reglas según el tamaño del carrito', async () => {
+  const ids = INITIAL_PRODUCTS.map(product => product.id);
+  const results = [];
+
+  for (let size = 1; size <= ids.length; size += 1) {
+    await environment.clearFirestore();
+    await seedData();
+    const id = `diag${size}123456789012345`;
+    try {
+      await commitProducts(ids.slice(0, size), id);
+      results.push({ size, allowed: true });
+    } catch (error) {
+      results.push({ size, allowed: false, code: error.code });
+    }
+  }
+
+  console.log('order-rule-size-diagnostics', JSON.stringify(results));
+  assert.equal(results[0].allowed, true);
 });
 
 test('rechaza aumento, stock negativo y descenso sin pedido asociado', async () => {

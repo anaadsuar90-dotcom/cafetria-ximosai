@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildOrderDraft,
   buildOrderText,
+  createOrderId,
   createOrderCode,
   createSlotKey,
   isValidMobile,
   normalizePhone,
   whatsappUrl
 } from './orderUtils.js';
+import { INITIAL_PRODUCTS } from './catalog.js';
 
 const sampleOrder = {
   orderCode: 'CX-AB12CD',
@@ -40,5 +43,26 @@ test('genera el mismo pedido para texto y WhatsApp', () => {
   assert.match(text, /Servicio: Mesa T1/);
   assert.match(text, /TOTAL: 6,00/);
   assert.equal(decodeURIComponent(whatsappUrl(sampleOrder).split('?text=')[1]), text);
+});
+
+test('prepara WhatsApp sin depender del registro remoto', () => {
+  const id = createOrderId();
+  const draft = buildOrderDraft({
+    cart: { bocadillo_tortilla: 1, cafe: 2, manzanilla: 1 },
+    products: INITIAL_PRODUCTS,
+    customerName: ' Ana ',
+    customerPhone: '+34 600 000 000',
+    serviceType: 'pickup',
+    tableId: '',
+    source: 'customer',
+    orderId: id
+  });
+
+  assert.match(id, /^[A-Za-z0-9]{20}$/);
+  assert.equal(draft.items.length, 3);
+  assert.equal(draft.total, 11.7);
+  assert.equal(draft.customerPhone, '600000000');
+  assert.equal(draft.stockCommitted, false);
+  assert.match(whatsappUrl(draft), /^https:\/\/wa\.me\/34660853782\?text=/);
 });
 

@@ -19,15 +19,16 @@ import {
 } from 'lucide-react';
 import { isFirebaseConfigured } from './firebase.js';
 import {
-  commitOrder,
-  createOrderId,
   createReservation,
-  subscribeProducts,
   subscribeReservationSlots,
   subscribeTables
 } from './firebaseData.js';
+import { INITIAL_TABLES } from './catalog.js';
+import { recordOrder, subscribeProducts } from './sheetsData.js';
 import {
+  buildOrderDraft,
   buildOrderText,
+  createOrderId,
   dateInputValue,
   isValidMobile,
   money,
@@ -324,6 +325,7 @@ export default function App() {
   const [reservationOpen, setReservationOpen] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [committedOrder, setCommittedOrder] = useState(null);
+  const [storageStatus, setStorageStatus] = useState('idle');
   const [whatsappOpened, setWhatsappOpened] = useState(false);
   const [formError, setFormError] = useState('');
   const [orderForm, setOrderForm] = useState({
@@ -336,12 +338,6 @@ export default function App() {
   const orderPromiseRef = useRef(null);
 
   useEffect(() => {
-    if (!isFirebaseConfigured) {
-      setDataError('Falta la configuración de Firebase. Revisa las variables VITE_FIREBASE_*.');
-      setLoading(false);
-      return undefined;
-    }
-
     let productsReady = false;
     let tablesReady = false;
     const finishLoading = () => {
@@ -352,26 +348,34 @@ export default function App() {
       (nextProducts, fromCache) => {
         productsReady = true;
         setProducts(nextProducts);
-        setOffline(fromCache && !navigator.onLine);
+        setOffline(Boolean(fromCache));
         finishLoading();
       },
       () => {
-        setDataError('No se pudo cargar la carta. Inténtalo de nuevo.');
-        setLoading(false);
+        setDataError('La carta de Google Sheets no está disponible; se muestra una copia local temporal.');
       }
     );
-    const unsubscribeTables = subscribeTables(
-      (nextTables, fromCache) => {
-        tablesReady = true;
-        setTables(nextTables);
-        setOffline(fromCache && !navigator.onLine);
-        finishLoading();
-      },
-      () => {
-        setDataError('No se pudieron cargar las mesas.');
-        setLoading(false);
-      }
-    );
+    let unsubscribeTables = () => {};
+    if (isFirebaseConfigured) {
+      unsubscribeTables = subscribeTables(
+        (nextTables, fromCache) => {
+          tablesReady = true;
+          setTables(nextTables);
+          setOffline(current => current || (fromCache && !navigator.onLine));
+          finishLoading();
+        },
+        () => {
+          tablesReady = true;
+          setTables(INITIAL_TABLES);
+          setDataError('No se pudieron actualizar las mesas; se muestra la configuración local.');
+          finishLoading();
+        }
+      );
+    } else {
+      tablesReady = true;
+      setTables(INITIAL_TABLES);
+      finishLoading();
+    }
 
     return () => {
       unsubscribeProducts();
@@ -441,6 +445,7 @@ export default function App() {
       const next = { ...current, [product.id]: nextQuantity };
       if (!nextQuantity) delete next[product.id];
       setCommittedOrder(null);
+      setStorageStatus('idle');
       orderIdRef.current = null;
       return next;
     });
@@ -501,46 +506,65 @@ export default function App() {
     }
     if (orderPromiseRef.current) return;
 
-    const pendingWindow = window.open('', '_blank');
-    setProcessing(true);
     setFormError('');
     if (!orderIdRef.current) orderIdRef.current = createOrderId();
 
-    const task = commitOrder({
-      cart,
-      products,
-      customerName: orderForm.customerName,
-      customerPhone: orderForm.customerPhone,
-      serviceType: mode === 'waiter' ? 'table' : orderForm.serviceType,
-      tableId: orderForm.tableId,
-      source: mode,
-      orderId: orderIdRef.current
-    });
+    let draft;
+    try {
+      draft = buildOrderDraft({
+        cart,
+        products,
+        customerName: orderForm.customerName,
+        customerPhone: orderForm.customerPhone,
+        serviceType: mode === 'waiter' ? 'table' : orderForm.serviceType,
+        tableId: orderForm.tableId,
+        source: mode,
+        orderId: orderIdRef.current
+      });
+    } catch (orderError) {
+      setFormError(orderError.message || 'No se pudo preparar el pedido.');
+      return;
+    }
+
+    const pendingWindow = window.open(whatsappUrl(draft), '_blank', 'noopener,noreferrer');
+    setWhatsappOpened(Boolean(pendingWindow));
+    setCommittedOrder(draft);
+    setStorageStatus('saving');
+    setProcessing(true);
+    const task = recordOrder(draft);
     orderPromiseRef.current = task;
 
     try {
       const order = await task;
       setCommittedOrder(order);
+      setStorageStatus('saved');
       setCart({});
-      if (pendingWindow) {
-        pendingWindow.opener = null;
-        pendingWindow.location.replace(whatsappUrl(order));
-        setWhatsappOpened(true);
-      } else {
-        setWhatsappOpened(false);
-        notify('Pedido guardado. Pulsa “Abrir WhatsApp” para continuar.');
-      }
+      notify('Pedido registrado en Google Sheets.');
     } catch (orderError) {
-      pendingWindow?.close();
-      if (orderError.code === 'stock-changed') {
-        setCart(current => {
-          const next = { ...current };
-          if (orderError.available > 0) next[orderError.productId] = orderError.available;
-          else delete next[orderError.productId];
-          return next;
-        });
-      }
-      setFormError(orderError.message || 'No se pudo confirmar el pedido.');
+      setStorageStatus('failed');
+      setFormError(`WhatsApp sigue disponible, pero el pedido no se ha registrado ni ha descontado stock: ${orderError.message || 'error de Google Sheets'}`);
+    } finally {
+      setProcessing(false);
+      orderPromiseRef.current = null;
+    }
+  };
+
+  const retryRecordOrder = async () => {
+    if (!committedOrder || orderPromiseRef.current) return;
+    setProcessing(true);
+    setStorageStatus('saving');
+    setFormError('');
+    const task = recordOrder(committedOrder);
+    orderPromiseRef.current = task;
+    try {
+      const order = await task;
+      setCommittedOrder(order);
+      setStorageStatus('saved');
+      setCart({});
+      notify('Pedido registrado en Google Sheets.');
+    } catch (orderError) {
+      setStorageStatus('failed');
+      setFormError(`WhatsApp sigue disponible, pero el registro ha vuelto a fallar: ${orderError.message || 'error de Google Sheets'}`);
     } finally {
       setProcessing(false);
       orderPromiseRef.current = null;
@@ -559,7 +583,10 @@ export default function App() {
 
   const startAnotherOrder = () => {
     setCommittedOrder(null);
+    setStorageStatus('idle');
     setWhatsappOpened(false);
+    setFormError('');
+    setCart({});
     orderIdRef.current = null;
     setView('menu');
     window.history.back();
@@ -607,10 +634,12 @@ export default function App() {
             <div className="success-panel order-success">
               <CheckCircle2 size={52} />
               <span className="eyebrow">{committedOrder.orderCode}</span>
-              <h2>Pedido guardado</h2>
+              <h2>{storageStatus === 'saved' ? 'Pedido registrado' : 'WhatsApp preparado'}</h2>
               <p>
-                El stock ya se ha descontado una sola vez.
-                {whatsappOpened ? ' WhatsApp está preparado.' : ' Abre WhatsApp para continuar.'}
+                {storageStatus === 'saved' && 'Google Sheets ha guardado el pedido y actualizado el stock.'}
+                {storageStatus === 'saving' && 'Estamos registrando el pedido en Google Sheets sin bloquear WhatsApp.'}
+                {storageStatus === 'failed' && 'El registro ha fallado, pero puedes enviar o copiar el pedido por WhatsApp.'}
+                {!whatsappOpened && ' Abre WhatsApp para continuar.'}
               </p>
               {formError && <p className="form-error" role="alert">{formError}</p>}
               <div className="actions">
@@ -626,6 +655,12 @@ export default function App() {
                 <button className="secondary" onClick={copyCommittedOrder}>
                   <Copy /> Copiar pedido
                 </button>
+                {storageStatus === 'failed' && (
+                  <button className="secondary" disabled={processing} onClick={retryRecordOrder}>
+                    {processing ? <LoaderCircle className="spin" /> : <WifiOff />}
+                    Reintentar registro
+                  </button>
+                )}
                 <button className="secondary" onClick={startAnotherOrder}>
                   <Plus /> Hacer otro pedido
                 </button>
@@ -734,15 +769,15 @@ export default function App() {
                   onClick={confirmAndOpenWhatsApp}
                 >
                   {processing ? <LoaderCircle className="spin" /> : <MessageCircle />}
-                  {processing ? 'Confirmando stock…' : 'Confirmar y abrir WhatsApp'}
+                  {processing ? 'Preparando…' : 'Confirmar y abrir WhatsApp'}
                 </button>
                 <button className="secondary" disabled>
                   <Copy /> Copiar pedido (disponible al confirmar)
                 </button>
               </div>
               <p className="privacy">
-                Al confirmar, Firestore crea el pedido y descuenta el stock de forma atómica.
-                WhatsApp se abre dirigido al 660 853 782.
+                WhatsApp se abre primero, dirigido al 660 853 782. El pedido y el stock se
+                registran después en Google Sheets mediante el backend seguro de Vercel.
               </p>
             </>
           )}
@@ -771,7 +806,7 @@ export default function App() {
           </button>
         </div>
         {mode === 'waiter' && <div className="waiter-banner">MODO CAMARERO</div>}
-        {offline && <p className="offline"><WifiOff /> Sin conexión: mostrando datos guardados.</p>}
+        {offline && <p className="offline"><WifiOff /> Actualización remota no disponible: mostrando una copia temporal.</p>}
         <div className="hero-copy">
           <span className="eyebrow">{sourceLabel(mode)} · Carta digital</span>
           <h1>Desayunos y algo más</h1>
